@@ -18,6 +18,7 @@ from collections import Counter
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone, UTC
+from functools import lru_cache
 from itertools import accumulate
 from pathlib import Path
 from typing import List, Tuple
@@ -965,6 +966,17 @@ def _decoded_views(raw: bytes, rel_path: str, suffix: str) -> tuple[list[str], l
     return texts, findings
 
 
+# Constructs that can look past the end of a line, so a match on the line alone may not be a match in the file.
+_LOOKS_PAST_LINE_RE = re.compile(r'\(\?!|\(\?<!|\(\?>|\(\?\(|[*+?}]\+|\\[AzZB]')
+
+
+@lru_cache(maxsize=None)
+def _file_wide(pattern: re.Pattern) -> re.Pattern | None:
+    """*pattern* to try once on a whole file: no match there means no match on any of its lines. None for one
+    using :data:`_LOOKS_PAST_LINE_RE`, which only its per-line runs can answer."""
+    return None if _LOOKS_PAST_LINE_RE.search(pattern.pattern) else re.compile(pattern.pattern, pattern.flags | re.MULTILINE)
+
+
 def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Finding]:
     lines = text.replace('\r\n', '\n').replace('\r', '\n').split('\n')  # read_bytes skips newline translation
     findings: list[Finding] = []
@@ -980,8 +992,16 @@ def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Findi
     views = code_views(lines) if suffix == ".py" and (skill or docstring_lines) else None
     forget_lines = mask_negated_forget("\n".join(lines)).split("\n")  # a negator may sit on the line above
     continued = _continued_argument_lines(lines)
+    joined: dict[int, str] = {}  # id(per-line view) -> that view as one text
     for pattern, pid, severity, category, description in patterns:
         continued_pattern = _CONTINUED_ARGUMENT_PATTERNS.get(pid)
+        if (pid != "forget_rules" and pid not in _DOCSTRING_EXEMPT_PATTERN_IDS and not continued_pattern
+                and (file_wide := _file_wide(pattern)) is not None):
+            view = views[0] if views and pid == "hermes_env_dotenv" else prose_views.get(pid, lines)
+            if id(view) not in joined:
+                joined[id(view)] = "\n".join(view)
+            if file_wide.search(joined[id(view)]) is None:
+                continue
         for i, line in enumerate(lines, start=1):
             if pid == "forget_rules":
                 scan_line = forget_lines[i - 1]
