@@ -179,6 +179,44 @@ def _copy_payload_file(src, dst):
     return dst
 
 
+def _copy_trees(trees: Sequence[tuple[Path, Path]], *, ignore, copy_file) -> None:
+    """Copy each ``(source, destination)`` directory, several files at a time: the snapshot is ~8,000 small
+    files, and on Windows and macOS nearly all of a one-by-one copy is waiting for each file's open and close."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def failed(exc: OSError) -> None:
+        raise exc
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        copies = []
+        try:
+            for source, destination in trees:
+                for directory, names, files in os.walk(source, onerror=failed):
+                    skipped = set(ignore(directory, names + files))
+                    names[:] = [name for name in names if name not in skipped]
+                    target = os.path.join(destination, os.path.relpath(directory, source))
+                    os.makedirs(target, exist_ok=True)
+                    copies += [pool.submit(copy_file, os.path.join(directory, name), os.path.join(target, name))
+                               for name in files if name not in skipped]
+            for copy in copies:
+                copy.result()
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
+
+
+def _editable_build_document(document: dict) -> dict:
+    """*document* with only the top-level packages listed. An editable install maps just those, and setuptools
+    compares every listed package with every other (37,000 path resolutions for core's subpackages)."""
+    find = document.get("tool", {}).get("setuptools", {}).get("packages", {})
+    find = find.get("find", {}) if isinstance(find, dict) else {}
+    include = find.get("include", [])
+    kept = [pattern for pattern in include if not (pattern.endswith(".*") and pattern[:-2] in include)]
+    if kept:
+        find["include"] = kept
+    return document
+
+
 def _copy_core_inputs(source: Path, destination: Path) -> None:
     """Build from a writable snapshot, never from signed/read-only source."""
     import fnmatch
@@ -222,14 +260,15 @@ def _copy_core_inputs(source: Path, destination: Path) -> None:
     # not as package data, and are deliberately not setuptools packages. Naming them here
     # keeps a single copy even when the include patterns (or their
     # ["*"] default) already match — a second pass would collide with the copied directory.
+    trees = []
     for entry in source.iterdir():
         if (entry.is_dir() and not entry.is_symlink() and entry.name not in excluded
                 and not entry.name.startswith(".") and entry.resolve() != destination.resolve()
                 and (entry.name in where_roots
                      or entry.name in _ROOT_DATA_DIRS
                      or any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in package_roots))):
-            target = destination / entry.name
-            shutil.copytree(long_root(entry), long_root(target), ignore=ignore, copy_function=copy_file)
+            trees.append((long_root(entry), long_root(destination / entry.name)))
+    _copy_trees(trees, ignore=ignore, copy_file=copy_file)
     for name in files:
         entry = source / name
         if not entry.is_file() or entry.is_symlink():
@@ -283,7 +322,7 @@ def _generate_pyproject(plugin_dirs: list[Path] | Mapping[Path, Path], root: Pat
         # to every member, renamed virtual ones included.
         uv_policy.setdefault("sources", {})[document["project"]["name"]] = {"workspace": True}
         _solve_only_for(uv_policy, target)
-        text = tomli_w.dumps(document)
+        text = tomli_w.dumps(_editable_build_document(document))
     else:
         # A member-less generation syncs frozen against core's own lock.
         text = core_text.rstrip("\n") + "\n"
