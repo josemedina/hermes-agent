@@ -12,7 +12,8 @@ import os
 import shutil
 import stat
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -179,30 +180,18 @@ def _copy_payload_file(src, dst):
     return dst
 
 
-def _copy_trees(trees: Sequence[tuple[Path, Path]], *, ignore, copy_file) -> None:
-    """Copy each ``(source, destination)`` directory, several files at a time: the snapshot is ~8,000 small
-    files, and on Windows and macOS nearly all of a one-by-one copy is waiting for each file's open and close."""
+def _copy_trees(copies: Sequence[Callable[[], object]]) -> None:
+    """Run each directory copy: at once on Windows and macOS, where most of the time goes to opening and closing
+    ~8,000 small files; in turn on Linux, where threads make the copy slower."""
+    if sys.platform not in ("win32", "darwin"):
+        for copy in copies:
+            copy()
+        return
     from concurrent.futures import ThreadPoolExecutor
 
-    def failed(exc: OSError) -> None:
-        raise exc
-
     with ThreadPoolExecutor(max_workers=8) as pool:
-        copies = []
-        try:
-            for source, destination in trees:
-                for directory, names, files in os.walk(source, onerror=failed):
-                    skipped = set(ignore(directory, names + files))
-                    names[:] = [name for name in names if name not in skipped]
-                    target = os.path.join(destination, os.path.relpath(directory, source))
-                    os.makedirs(target, exist_ok=True)
-                    copies += [pool.submit(copy_file, os.path.join(directory, name), os.path.join(target, name))
-                               for name in files if name not in skipped]
-            for copy in copies:
-                copy.result()
-        except BaseException:
-            pool.shutdown(cancel_futures=True)
-            raise
+        for copied in [pool.submit(copy) for copy in copies]:
+            copied.result()
 
 
 def _editable_build_document(document: dict) -> dict:
@@ -260,15 +249,17 @@ def _copy_core_inputs(source: Path, destination: Path) -> None:
     # not as package data, and are deliberately not setuptools packages. Naming them here
     # keeps a single copy even when the include patterns (or their
     # ["*"] default) already match — a second pass would collide with the copied directory.
-    trees = []
+    copies = []
     for entry in source.iterdir():
         if (entry.is_dir() and not entry.is_symlink() and entry.name not in excluded
                 and not entry.name.startswith(".") and entry.resolve() != destination.resolve()
                 and (entry.name in where_roots
                      or entry.name in _ROOT_DATA_DIRS
                      or any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in package_roots))):
-            trees.append((long_root(entry), long_root(destination / entry.name)))
-    _copy_trees(trees, ignore=ignore, copy_file=copy_file)
+            target = destination / entry.name
+            copies.append(partial(shutil.copytree, long_root(entry), long_root(target), ignore=ignore,
+                                  copy_function=copy_file))
+    _copy_trees(copies)
     for name in files:
         entry = source / name
         if not entry.is_file() or entry.is_symlink():
